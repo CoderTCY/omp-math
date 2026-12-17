@@ -1,0 +1,29 @@
+[math]
+enabled = true
+backend = "auto"
+streaming = true
+
+[math.inline]
+enabled = true
+scale = 1.0
+baseline = 0.78
+min-scale = 0.65
+max-columns = 48
+
+[math.display]
+enabled = true
+scale = 1.15
+alignment = "center"
+max-rows = 16
+
+[math.atlas]
+columns = 64
+rows = 32
+
+[math.cache]
+memory-mb = 32
+persist = false
+disk-mb = 128
+
+[math.interaction]
+enabled = true
