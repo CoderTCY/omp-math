@@ -6,7 +6,30 @@ import type { Expression, ImagePage, Layout, VectorPage } from './model';
 
 const cacheDir = join(import.meta.dir, '.cache');
 const encoder = new TextEncoder();
-const version = 'newcm-4.1.3-v1';
+const version = 'newcm-4.1.3-v2';
+const batchSize = 256;
+
+interface Prefix {
+  pages: ImagePage[] | undefined;
+  count: number;
+}
+
+// The direct backend has 16 slots. Leave headroom for the next batch and
+// keep recent pages stable while packing older formulas back into atlases.
+function compactPrefix(pages: ImagePage[]): number {
+  if (pages.length < 12) return 0;
+  // Pages are ordered by their first index, but regions on different pages
+  // can interleave. Never split through a repeated or multi-page expression.
+  let last = -1;
+  let cut = 0;
+  for (let i = 0; i < pages.length - 6; i++) {
+    last = Math.max(last, pages[i].regions.at(-1)!.index);
+    if (last < pages[i + 1].regions[0].index) cut = i + 1;
+  }
+  if (cut < 2) return 0;
+  pages.splice(0, cut);
+  return pages[0].regions[0].index;
+}
 
 export function renderKey(expressions: Expression[], layout: Layout) {
   return new Bun.CryptoHasher('sha256').update(JSON.stringify([version, layout, expressions])).digest('hex');
@@ -68,9 +91,11 @@ export class Renderer {
     return promise;
   }
 
-  private async build(key: string, expressions: Expression[], layout: Layout) {
+  private async build(key: string, expressions: Expression[], layout: Layout, prefix?: Prefix) {
+    const streaming = key.startsWith('stream:');
+    const persist = this.config.disk && !streaming;
     const path = join(cacheDir, `${key}.json`);
-    if (this.config.disk) {
+    if (persist) {
       const file = Bun.file(path);
       if (await file.exists() && file.size <= this.config.memory) {
         const pages: ImagePage[] | undefined = await file.json().catch(() => undefined);
@@ -78,20 +103,41 @@ export class Renderer {
           typeof p.data === 'string' && /^iVBORw0KGgo[A-Za-z0-9+/]+=*$/.test(p.data))) return pages;
       }
     }
-    if (this.stopped) return [];
-    const vectors = await this.typeset(expressions, layout);
-    const pages: ImagePage[] = [];
-    let pixels = 0;
-    for (const { svg, ...page } of vectors) {
-      const widthPx = page.columns * layout.cell.w;
-      const heightPx = page.rows * layout.cell.h;
-      if (this.stopped || (pixels += widthPx * heightPx) > 12_000_000) break;
-      const png = await rasterizeSvg(encoder.encode(svg), widthPx, heightPx, 1);
-      const view = new DataView(png.buffer, png.byteOffset, png.byteLength);
-      if (view.getUint32(16) !== widthPx || view.getUint32(20) !== heightPx) throw new Error('Atlas grid mismatch');
-      pages.push({ ...page, key: `math:${key}:${pages.length}`, data: Buffer.from(png.buffer, png.byteOffset, png.byteLength).toString('base64'), widthPx, heightPx });
+    // Keep the original page keys and coordinates for the unchanged prefix.
+    const pages = prefix?.pages?.slice() ?? [];
+    const offset = prefix?.pages ? prefix.count : 0;
+    const compact = compactPrefix(pages);
+    let remaining = this.config.memory - 256;
+    for (const page of pages) remaining -= page.data.length + page.regions.length * 64;
+    // Skip the immutable middle range between the compacted prefix and suffix.
+    for (let start = compact ? 0 : offset; start < expressions.length;) {
+      const to = start < compact ? compact : expressions.length;
+      if (this.stopped) return [];
+      const batch = !start && to === expressions.length && to <= batchSize
+        ? expressions : expressions.slice(start, Math.min(start + batchSize, to));
+      const vectors = await this.typeset(batch, layout);
+      // A stream can reach the same text via different batch boundaries.
+      // Identify the pixels by their batch, not by the whole reply.
+      const atlas = streaming ? renderKey(batch, layout) : key;
+      for (const [index, { svg, ...page }] of vectors.entries()) {
+        if (this.stopped) return [];
+        const widthPx = page.columns * layout.cell.w;
+        const heightPx = page.rows * layout.cell.h;
+        if (widthPx * heightPx > 12_000_000) continue;
+        const png = await rasterizeSvg(encoder.encode(svg), widthPx, heightPx, 1);
+        const view = new DataView(png.buffer, png.byteOffset, png.byteLength);
+        if (view.getUint32(16) !== widthPx || view.getUint32(20) !== heightPx) throw new Error('Atlas grid mismatch');
+        remaining -= Math.ceil(png.byteLength / 3) * 4 + page.regions.length * 64;
+        if (remaining < 0) throw new Error('Formula images exceed memory budget');
+        if (start) for (const region of page.regions) region.index += start;
+        const pageKey = streaming ? `math:stream:${atlas}:${index}` : `math:${key}:${pages.length}`;
+        pages.push({ ...page, key: pageKey, data: Buffer.from(png.buffer, png.byteOffset, png.byteLength).toString('base64'), widthPx, heightPx });
+      }
+      start += batch.length;
+      if (start === compact) start = offset;
     }
-    if (this.config.disk && !this.stopped && pages.length) {
+    if (streaming && pages.length > 1) pages.sort((a, b) => a.regions[0].index - b.regions[0].index);
+    if (persist && !this.stopped && pages.length) {
       const tmp = `${path}.${crypto.randomUUID()}.tmp`;
       try {
         await mkdir(cacheDir, { recursive: true });
@@ -152,7 +198,7 @@ export class Renderer {
     return entry.pages;
   }
 
-  request(key: string, expressions: Expression[], layout: Layout, current: () => boolean) {
+  request(key: string, expressions: Expression[], layout: Layout, current: () => boolean, prefix?: Prefix) {
     const cached = this.get(key);
     if (cached) return Promise.resolve(cached);
     const existing = this.pending.get(key);
@@ -163,7 +209,7 @@ export class Renderer {
     const callers = [current];
     const job = this.queue.then(async () => {
       if (this.stopped || !callers.some(active => active())) return [];
-      const pages = await this.build(key, expressions, layout).catch(error => {
+      const pages = await this.build(key, expressions, layout, prefix).catch(error => {
         this.error = String(error).slice(0, 250);
         return [] as ImagePage[];
       });

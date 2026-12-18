@@ -27,6 +27,33 @@ test('streaming preserves the closed prefix but never paints stale math after a 
   } finally { renderer.dispose(); }
 });
 
+test('streamed additions keep recent image identities through compaction and preserve every occurrence', async () => {
+  const renderer = new Renderer({ memory: 2_000_000, disk: 0 });
+  const block: Block = { id: 'stream', index: 0, timestamp: 2, formulas: [] };
+  let text = '';
+  try {
+    for (let i = 0; i < 18; i++) {
+      text += i % 2 ? ' $y$' : ' $x$';
+      block.formulas = parseFormulas(text);
+      const ready = Promise.withResolvers<void>();
+      const old = renderBlock(block, layout, true, renderer, ready.resolve);
+      await ready.promise;
+      const pages = renderer.get(block.ready!)!;
+      const regions = pages.flatMap(p => p.regions.map(r => r.index)).sort((a, b) => a - b);
+      expect(regions).toEqual([...Array(i + 1).keys()]);
+      for (const page of old?.slice(-6) ?? []) expect(pages).toContain(page);
+      if (i === 17) expect(pages.length).toBeLessThan(16);
+    }
+    const done = Promise.withResolvers<void>();
+    const previous = renderer.get(block.ready!);
+    expect(renderBlock(block, layout, false, renderer, done.resolve)).toBe(previous);
+    await done.promise;
+    const final = renderer.get(block.ready!)!;
+    expect(final).toHaveLength(1);
+    expect(final[0].regions.map(r => r.index)).toEqual([...Array(18).keys()]);
+  } finally { renderer.dispose(); }
+});
+
 test('standalone fallback emits a self-contained vector rather than Kitty markers', async () => {
   const renderer = new Renderer({ memory: 2_000_000, disk: 0 });
   try {

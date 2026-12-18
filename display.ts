@@ -10,6 +10,7 @@ export interface Block {
   formulas: Formula[];
   target?: string;
   ready?: string;
+  painted?: string;
   previous?: Expression[];
   geometry?: string;
   timer?: Timer;
@@ -17,20 +18,28 @@ export interface Block {
 
 export function renderBlock(block: Block, layout: Layout, streaming: boolean, renderer: Renderer, refresh: () => void) {
   const expressions = block.formulas.map(({ latex, display }) => ({ latex, display }));
-  const key = renderKey(expressions, layout);
   const geometry = JSON.stringify(layout);
   if (block.geometry !== geometry || block.previous?.some((old, i) =>
     old.latex !== expressions[i]?.latex || old.display !== expressions[i]?.display)) {
-    block.ready = undefined;
+    block.ready = block.painted = undefined;
   }
-  if (block.target !== key || (!streaming && block.timer)) {
+  const hash = renderKey(expressions, layout);
+  const key = streaming ? `stream:${hash}` : hash;
+  if (block.target === key && block.ready === key) {
+    const cached = renderer.get(key);
+    if (cached) return cached;
+    block.target = block.ready = block.painted = undefined;
+  }
+  if (block.target !== key) {
     clearTimeout(block.timer);
     block.geometry = geometry;
     block.target = key;
     const start = () => {
       block.timer = undefined;
       const current = () => block.target === key;
-      void renderer.request(key, expressions, layout, current).then(() => {
+      const prefix = streaming && block.ready && block.previous
+        ? { pages: renderer.get(block.ready), count: block.previous.length } : undefined;
+      void renderer.request(key, expressions, layout, current, prefix).then(() => {
         if (!current()) return;
         block.ready = key;
         block.previous = expressions;
@@ -48,13 +57,17 @@ export function renderBlock(block: Block, layout: Layout, streaming: boolean, re
 }
 
 export function compose(text: string, block: Block, pages: ImagePage[], graphics: Graphics,
-  width: number, center: boolean, links: boolean) {
+  width: number, center: boolean, links: boolean, renderer: Renderer) {
   const replacements: (string | undefined)[] = [];
-  for (const page of pages) {
+  let pending = false;
+  function paint(page: ImagePage) {
     const slice = graphics.draw(page);
-    if (!slice) continue;
+    if (!slice) {
+      pending ||= graphics.pending;
+      return;
+    }
     for (const region of page.regions) {
-      if (region.columns > width) continue;
+      if (region.columns > width || replacements[region.index]) continue;
       const formula = block.formulas[region.index];
       const url = `omp-math:formula/${block.id}/${region.index}`;
       // Start with an ANSI token, not four spaces (an indented code block).
@@ -63,6 +76,13 @@ export function compose(text: string, block: Block, pages: ImagePage[], graphics
       // omp preserves soft newlines, but a hard break trims the next row's padding.
       if (lines.length) replacements[region.index] = lines.join('\n');
     }
+  }
+  for (const page of pages) paint(page);
+  // Rasterization can finish before the host has prepared its image file.
+  // Only a verified unchanged prefix may bridge that gap, never a rewritten formula.
+  if (!pending) block.painted = block.ready;
+  else if (block.painted && block.painted !== block.ready) {
+    for (const page of renderer.get(block.painted) ?? []) paint(page);
   }
   return replaceFormulas(text, block, replacements);
 }

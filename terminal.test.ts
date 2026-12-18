@@ -22,8 +22,9 @@ async function withTerminal(
   backend: Backend,
   run: (graphics: Graphics, terminal: ProcessDriverTest) => void,
   program = 'rio',
+  conpty = false,
 ) {
-  const terminal = await startProcessDriver({ env: { TERM_PROGRAM: program }, imageBudget: 1 }, '\x1b[6;22;10t');
+  const terminal = await startProcessDriver({ env: { TERM_PROGRAM: program }, imageBudget: 1, conpty }, '\x1b[6;22;10t');
   terminal.output.length = 0;
   const graphics = new Graphics(backend);
   try {
@@ -59,6 +60,29 @@ test('auto draws an offset sub-grid with the host image and placement colors', (
       } finally { dispose(); }
     });
   }));
+
+test('Rio on ConPTY restores images in the first frame after a transcript replay', () =>
+  withTerminal('auto', (graphics, { driver, output }) => {
+    createRoot(dispose => {
+      try {
+        const lines = graphics.draw(page)!(region);
+        const [[id, placements]] = kittyReferences(lines);
+        const [placement] = placements;
+        driver.present({ viewport: lines, cursor: null });
+        output.length = 0;
+        driver.resetDisplay();
+        driver.present({ viewport: lines, cursor: null, history: { id: 1, kind: 'replay', rows: [] } });
+        const frame = output.join('');
+        const clear = frame.indexOf('a=d,d=A');
+        const upload = frame.indexOf(kittyTransmit(page.data, id));
+        const place = frame.indexOf(kittyVirtualPlace({ id, placement, columns: 4, rows: 3 }));
+        expect(clear).toBeGreaterThanOrEqual(0);
+        expect(upload).toBeGreaterThan(clear);
+        expect(place).toBeGreaterThan(upload);
+        expect(frame.indexOf(KITTY_PLACEHOLDER)).toBeGreaterThan(place);
+      } finally { dispose(); }
+    });
+  }, 'rio', true));
 
 test('auto respects host demotion and restores the image after the other owner leaves', () =>
   withTerminal('auto', (graphics, { driver, output }) => {

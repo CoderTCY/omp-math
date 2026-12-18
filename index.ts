@@ -1,7 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from '@oh-my-pi/pi-coding-agent';
 import { settings } from '@oh-my-pi/pi-coding-agent/config/settings';
 import { activeTerminalDriver } from '@oh-my-pi/pi-tui/driver/session';
-import { getOwner } from '@oh-my-pi/pi-tui/reactive';
+import { getOwner, signal, type Signal } from '@oh-my-pi/pi-tui/reactive';
 import { cfgTerminalShowImages, cfgTuiRenderSvg } from '@oh-my-pi/pi-coding-agent/modes/settings';
 import { cfgExtensionAssistantTextRenderers } from '@oh-my-pi/pi-coding-agent/extensibility/settings';
 import { loadConfig } from './config';
@@ -11,12 +11,21 @@ import { preview } from './preview';
 import { Renderer } from './render';
 import { Graphics } from './terminal';
 
+const actions = [
+  { value: 'toggle', description: '切换公式图片渲染' },
+  { value: 'source', description: '查看最近回复的 LaTeX 源码' },
+  { value: 'calibrate', description: '校准行内公式基线和缩放' },
+  { value: 'doctor', description: '查看终端和渲染器状态' },
+  { value: 'cache clear', description: '清理公式缓存' },
+].map(action => ({ ...action, label: action.value }));
+const usage = actions.map(action => action.value).join(' | ');
+
 export default function math(pi: ExtensionAPI) {
   const config = loadConfig();
   let graphics = new Graphics(config.backend);
   let renderer = new Renderer(config);
   let context: ExtensionContext | undefined;
-  const blocks = new Map<string, Block>();
+  const blocks = new Map<string, Block & { repaint: Signal<void> }>();
   const dirty = new Set<number>();
   let timer: Timer | undefined;
   let unwatch: (() => void) | undefined;
@@ -68,13 +77,13 @@ export default function math(pi: ExtensionAPI) {
     const timestamp = message.timestamp;
     const id = `${timestamp}:${contentIndex}`;
     let block = blocks.get(id);
-    const formulas = /[$\\]/.test(text) ? parseFormulas(text).filter(f => f.display ? config.display : config.inline).slice(0, 256) : [];
+    const formulas = parseFormulas(text).filter(f => f.display ? config.display : config.inline);
     if (!formulas.length) {
       if (block) forget(block);
       return;
     }
     if (!block) {
-      block = { id: crypto.randomUUID(), timestamp, index: contentIndex, formulas };
+      block = { id: crypto.randomUUID(), timestamp, index: contentIndex, formulas, repaint: signal<void>(undefined, { equals: false }) };
       blocks.set(id, block);
     } else block.formulas = formulas;
     if (!config.enabled || (streaming && !config.streaming) || !cfgTerminalShowImages.get(settings)) return;
@@ -118,8 +127,13 @@ export default function math(pi: ExtensionAPI) {
       return replaceFormulas(text, block, fences);
     }
     const layout = config.layout(cell, width, color);
-    const pages = renderBlock(block, layout, streaming, renderer, () => refresh(timestamp));
-    if (pages) return compose(text, block, pages, graphics, width, config.center, links);
+    // rerenderMessage replays the entire terminal history once any rows of
+    // this reply have scrolled out. That replay deletes all Kitty images.
+    // Invalidate only the live Markdown computation until the reply is sealed.
+    const repaint = block.repaint;
+    if (streaming) repaint();
+    const pages = renderBlock(block, layout, streaming, renderer, streaming ? () => repaint.set() : () => refresh(timestamp));
+    if (pages) return compose(text, block, pages, graphics, width, config.center, links, renderer);
   });
 
   async function browse(ctx: ExtensionContext, source: boolean, selected?: Block, index = 0) {
@@ -137,7 +151,7 @@ export default function math(pi: ExtensionAPI) {
   pi.registerLinkScheme('omp-math');
   pi.on('link_activate', async (event, ctx) => {
     if (!config.links) return;
-    const match = /^omp-math:formula\/([0-9a-f-]{36})\/(\d{1,3})$/.exec(event.url);
+    const match = /^omp-math:formula\/([0-9a-f-]{36})\/(\d+)$/.exec(event.url);
     if (!match) return;
     const block = [...blocks.values()].find(item => item.id === match[1]);
     const index = Number(match[2]);
@@ -145,7 +159,12 @@ export default function math(pi: ExtensionAPI) {
   });
 
   pi.registerCommand('math', {
-    description: '公式预览、源码和排版设置 · toggle | source | calibrate | doctor | cache clear',
+    description: `公式预览、源码和排版设置 · ${usage}`,
+    getArgumentCompletions(prefix) {
+      const query = prefix.trimStart().toLowerCase().replace(/\s+/g, ' ');
+      const matches = actions.filter(action => action.value.startsWith(query));
+      return matches.length ? matches : null;
+    },
     async handler(args, ctx) {
       if (!ctx.hasUI) return;
       switch (args.trim()) {
@@ -168,11 +187,11 @@ export default function math(pi: ExtensionAPI) {
           ctx.ui.notify('公式缓存已清理');
           break;
         }
-        default: return ctx.ui.notify('/math [toggle | source | calibrate | doctor | cache clear]', 'warning');
+        default: return ctx.ui.notify(`/math [${usage}]`, 'warning');
       }
       for (const block of blocks.values()) {
         clearTimeout(block.timer);
-        block.target = block.ready = undefined;
+        block.target = block.ready = block.painted = undefined;
         refresh(block.timestamp);
       }
     },

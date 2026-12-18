@@ -28,6 +28,16 @@ test('Worker renders NewCM paths through native PNG, sharing repeated inline reg
   } finally { renderer.dispose(); }
 });
 
+test('later worker batches keep original formula indices across repeated and invalid expressions', async () => {
+  const renderer = new Renderer({ memory: 2_000_000, disk: 0 });
+  const input = [...Array(256).fill(inline('x')), inline('\\badcommand{'), inline('y'), inline('y')];
+  try {
+    const pages = await renderer.request(renderKey(input, layout), input, layout, () => true);
+    expect(pages.flatMap(p => p.regions.map(r => r.index))).toEqual([...Array(256).keys(), 257, 258]);
+    expect(pages.at(-1)!.data).not.toBe(pages[0].data);
+  } finally { renderer.dispose(); }
+});
+
 test('invalid or unsafe TeX stays native without blocking later expressions; atlas paginates', async () => {
   const renderer = new Renderer({ memory: 2_000_000, disk: 0 });
   const small = { ...layout, atlasColumns: 5, atlasRows: 1 };

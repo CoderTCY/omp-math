@@ -112,6 +112,7 @@ export class Graphics {
 
   #select(driver: Driver) {
     if (driver.capabilities.images !== 'kitty' || !kittyPlaceholdersSupported(driver.identity.id, process.env)) return;
+    // The host replays uploads in the same frame as its Kitty delete-all.
     if (this.backend !== 'direct' && typeof driver.images?.rows === 'function') return 'host';
     if (this.backend !== 'host' && typeof driver.writeRaw === 'function') return 'direct';
   }
@@ -167,6 +168,8 @@ export class Graphics {
     }
     return regionDrawer(first.slice(0, start));
   }
+
+  get pending() { return this.#last === 'pending'; }
 
   status(): string {
     const driver = activeTerminalDriver();
